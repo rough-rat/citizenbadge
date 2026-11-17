@@ -197,3 +197,4 @@ Firmware (papajbadge-rs / ch58x-hal) must be changed, otherwise BLE timing has n
 | PB12/PB13 | SDA/SCL | OLED 0x3C, MSA3S02 0x62 |
 | PA4, PA15 | — | free |
 # citizenbadge
+# citizenbadge
