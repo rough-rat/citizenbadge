@@ -1,0 +1,16 @@
+# Local utilities
+/utils/
+
+# KiCad local state, caches, and automatic backups
+*.kicad_prl
+*-backups/
+*.kicad_sch-bak
+*.kicad_pcb-bak
+_autosave-*
+~*.lck
+fp-info-cache
+
+# Local agent configuration
+/.agents/
+/.codex/
+/.aws/
