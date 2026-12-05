@@ -14,3 +14,8 @@ fp-info-cache
 /.agents/
 /.codex/
 /.aws/
+
+# Local test firmware
+/test-fw/
+
+**/gerber/**
