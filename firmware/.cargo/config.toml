@@ -1,0 +1,7 @@
+[build]
+target = "riscv32imc-unknown-none-elf"
+
+[target.riscv32imc-unknown-none-elf]
+# USB (CDC reset + wchisp) when the badge is on USB, else wlink. See tools/flash.sh.
+runner = "tools/flash.sh"
+rustflags = ["-C", "link-arg=-Tlink-ch58x.x"]
