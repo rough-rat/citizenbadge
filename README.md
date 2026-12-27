@@ -19,10 +19,20 @@ VBUS ──┬──►|── D2 B5819W ─────────────
 ```
 
 - USB present: Q1 gate = 5 V -> Q1 off; VSYS fed from VBUS through D2 (VSYS ≈ VBUS − 0.35 V ≈ 4.6–4.9 V).
-  The battery only sees charge current, so TP4054 terminates correctly.
+  Loads on VSYS bypass the battery. The OLED is an exception: Q5 feeds it from LIPO+,
+  so the OLED must be powered off during charging to avoid interfering with termination.
 - USB absent: R21 pulls the gate low -> Q1 on, battery feeds VSYS (≤ 85 mΩ drop).
-- Charge current = 1000 V / R_PROG = ~300 mA (R20 3.3k). SOT-23-5 (250 °C/W) will thermally
-  throttle at the start of a charge; use 4.7k (~210 mA) if it should stay cool.
+- Current schematic: R20 = **3.3 kΩ**, between U2 PROG (pin 5) and GND. The
+  [JSMSEMI TP4054 datasheet](https://www.lcsc.com/datasheet/C5381776.pdf), page 3,
+  explicitly lists 3.3 kΩ → 300 mA (`I_CHG ≈ 1000 / R_PROG` in amperes/ohms gives 303 mA).
+  For the selected **400 mAh protected cell**, this is approximately **0.75C**.
+  Cell capacity and protection alone do not establish its allowed charge rate; the cell must
+  support at least this charging current. No resistor change has been made.
+- Charge termination is nominally one tenth of programmed current, approximately **30 mA**.
+  The charger measures total BAT-pin current, including any OLED load, rather than cell
+  current alone. Its thermal regulation can reduce actual charging current; at 5 V input,
+  3.6 V battery and 300 mA, charger dissipation is approximately 0.42 W. Actual temperature
+  depends on the PCB copper and ambient conditions.
 - Red LED (D5) = charging (TP4054 CHRG, open drain). White LED (D4) = USB present.
 - Compared to the BQ24073: no input current limit, no OVP (TP4054 abs max 7 V), float voltage
   4.16–4.28 V instead of ±0.5 %, no safety timer / NTC. B5819W reverse leakage drains a few µA
@@ -72,6 +82,35 @@ Firmware:
 | R41 | 1M | C26083 |
 | R42 | 100k | C25741 (Basic) |
 
+### USB presence detection
+
+Q9 provides an active-low USB presence input on **PB7** (also UART0 TX, test point TP1 "UART_DBG"). This detects USB power, not the
+charger's instantaneous charging state; the OLED stays off for the entire USB connection,
+including after charge termination and during automatic recharge.
+
+```
+VBUS ── Q9 gate (2N7002)
+GND ─── Q9 source
+VDD ── R51 47k ──┬── USB_PRESENT_N → PB7 (TP1)
+                 └── Q9 drain
+```
+
+- USB connected: Q9 on → PB7 low. USB disconnected: Q9 off → R51 pulls PB7 high.
+- Existing R21 (100k from VBUS to GND) also discharges Q9's gate after USB removal.
+- The GPIO pull-up uses VDD, so the input is not pulled to 5 V or to a live battery rail
+  while the MCU is unpowered. Q9 uses the same part as Q4/Q6.
+- PB7 is also UART0 TX (TP1). The firmware does not log there; PB7 is only an input.
+- Firmware: configure PB7 as a digital input, read it before enabling the OLED, and monitor
+  it while operating. Low means inhibit OLED power. On USB insertion, send display-off and
+  then drive PA13 low. Do not enable the display at boot before checking this input.
+- Q9 and R51 are connected using labels in the schematic. Their PCB placement and routing
+  still need updating.
+
+| Ref | Part | LCSC |
+|---|---|---|
+| Q9 | 2N7002, SOT-23 | C8545 |
+| R51 | 47k, 0402 | C25792 |
+
 ## Display
 
 Wisevision X032-6032TSWAG02-H14, 0.32" 60×32 PMOLED, SSD1315, I²C (LCSC C18723006).
@@ -98,9 +137,11 @@ PA13 (OLED_PWR) ── Q6 G, R44 47k to GND
 
 - VBAT (charge-pump supply) is switched, as the datasheet requires ("add Electronic Switch circuit,
   otherwise leak current"). Q1/Q2 FDN338P/FDN335N replaced by AO3401A/2N7002 (Basic, already used).
+- **Keep the OLED off while charging:** send display-off, then drive PA13 low to open Q5.
+  Display-off alone does not disconnect its battery supply. See the review requirements below.
 - VBAT is fed from **LIPO+, not VSYS**: VBAT abs max is 4.3 V (recommended 3.5–4.2 V) and VSYS
   reaches ~4.9 V on USB. LIPO+ is capped at 4.28 V by the TP4054. Below ~3.5 V battery the panel is
-  out of spec (may dim).
+  out of spec. Firmware must turn the badge off below **3.6 V LIPO+**, before reaching that limit.
 - VDD = `3V3_SYS` (must equal MCU I/O voltage). I²C pull-ups R45/R46 4.7k to 3V3_SYS.
 - RES#: R19 3k pull-up + C48 1 µF -> ~3 ms power-on reset (no GPIO used).
 - Caps per datasheet: C43/C45 flying 1 µF, C28 VCOMH 2.2 µF, C47 VDD 4.7 µF + C15 100n,
@@ -138,6 +179,14 @@ OLED_VBAT ── R49 47k ──┬── VBAT_SENSE → PA14 (AIN4)
 - Ratio 1/2: 4.28 V max -> 2.14 V. Use ADC PGA -6 dB (range up to 3.15 V) with the input buffer on.
   Vref = VINTA = 1.05 V ±1.5 %; calibrate per board if the gauge needs to be accurate.
   C49 supplies the sample-and-hold charge; take a dummy conversion first.
+- Required cutoff: **turn the badge off when LIPO+ is below 3.6 V**; refuse normal operation
+  at boot if already below that threshold. Measure with Q5 briefly enabled and the panel
+  commanded off, then disable Q5 again if charging. Account for ADC/divider error and load
+  sag, and add restart hysteresis to avoid repeated power cycling.
+- Shutdown order: display-off → PA13 low → required display power-down delay → PA5 low.
+  On battery, releasing PWR_HOLD removes the MCU supply once the button is released.
+  While USB is connected, D6 holds U5 enabled, so firmware can stop application activity
+  and disable the OLED but cannot physically remove the 3.3 V rail.
 
 ## Audio
 
@@ -161,7 +210,7 @@ VSYS ── R47 10Ω 1206 ── BUZ_P ── BUZZER ── BUZ_N ──┬─�
     FIFO and the FIFO-half interrupt, but without DMA it is sensitive to BLE interrupt latency.
 - The PWMx block (PWM4–11) is not usable for music: shared 8-bit divider/period, lowest tone
   ≈ 915 Hz at 60 MHz.
-- PA9 is also UART1 TX; log on UART0 (PB7) as papajbadge-rs already does.
+- PA9 is also UART1 TX; firmware logs over USB CDC; UART0 TX (PB7, TP1) is USB_PRESENT_N and unused for logs.
 
 ## 32 kHz clock
 
@@ -173,12 +222,50 @@ Firmware (papajbadge-rs / ch58x-hal) must be changed, otherwise BLE timing has n
 - `ch58x-hal/src/ble/mod.rs`: `SelRTCClock` to an internal option and `rcCB` to a wrapper around
   `Lib_Calibration_LSI` (call it periodically / on temperature change).
 
+## Schematic review decisions (2026-11-17)
+
+The original Q5/Q6 OLED power switch is retained; the proposed OLED LDO rework was reverted.
+These are design decisions and requirements, not completed bench validation.
+
+1. **AE1 antenna:** the same antenna has given good range in another design (user observation).
+   Retain the present antenna circuit for this revision. That is useful practical evidence,
+   but the new board's ground plane, feed and surrounding parts can change RF performance;
+   range on this assembled badge remains to be checked.
+2. **Low battery:** the badge must be off below **3.6 V LIPO+**. Implement both a boot check
+   and runtime monitoring with the existing switched R49/R50 ADC divider. This is a firmware
+   requirement, not a hardware cutoff already implemented by the schematic.
+3. **Charging with OLED:** do not keep the OLED powered while charging the cell. Its supply
+   comes directly from LIPO+ and can prevent or delay the approximately 30 mA termination
+   threshold being reached. Drive PA13 low to switch off Q5, rather than relying only on a
+   display-off command. **Q9/R51 now detect USB presence on PB7 (`USB_PRESENT_N`)**;
+   firmware must inhibit the OLED whenever PB7 is low. This conservatively covers charging,
+   charge completion and automatic recharge without needing a CHRG connection.
+4. **Planned verification:** the user will verify original review finding 4 on another device
+   today (2026-11-17). Result pending; the subject of that original numbered finding needs
+   clarification before this can be treated as a specific test or a resolved issue.
+5. **Accepted risk:** the user accepts the risk in original review finding 5 for this revision.
+   The subject of that finding needs clarification; this records the decision without
+   claiming that an unidentified electrical concern has been resolved.
+6. **Battery and charging:** the selected cells include battery protection and have **400 mAh**
+   capacity (user specification). Current R20 = **3.3 kΩ** programs approximately **300 mA
+   (0.75C)**, with approximately **30 mA** termination current. Cell protection is the backup;
+   firmware still enforces the 3.6 V operating cutoff. Confirm the cell's permitted charging
+   current against its specification; capacity alone does not establish it.
+7. **Old BOM:** `jlcpcb/production_files/BOM-papajbadge.csv` has been removed. Regenerate a
+   BOM from the final schematic for assembly; the remaining manufacturing files are not
+   validated as current by that deletion.
+
 ## Open items
 
-- `+3.3V` (J100 pin 1) is not connected to `VDD`.
-- `LIPO+` has no battery connector yet.
-- PA4 and PA15 are unused; PB4 is connected to `ACC_INT`.
-- Optional: VBUS divider to a free pin so firmware can see USB presence.
+- Implement and verify the 3.6 V cutoff and OLED-off USB policy above, using PB7
+  (`USB_PRESENT_N`). Place and route Q9/R51 on the PCB.
+- Record today's bench result and identify original findings 4 and 5.
+- Check AE1 range on this board after assembly.
+- Confirm the protected 400 mAh cell allows approximately 300 mA charging; check charger
+  temperature on the assembled PCB.
+- Current netlist confirms P1 is the battery connector (pin 2 = LIPO+, pin 1 = GND) and
+  J100 pin 1 is on VDD; the previous README open items for these were stale.
+- PA15 remains unused; PA4 is unused too (USB_PRESENT_N is on PB7), and PB4 is `ACC_INT`.
 
 ## MCU pin use (CH582F)
 
@@ -193,8 +280,9 @@ Firmware (papajbadge-rs / ch58x-hal) must be changed, otherwise BLE timing has n
 | PA13 | OLED_PWR | high = OLED VBAT on (also powers the battery divider) |
 | PA14 | VBAT_SENSE | battery voltage / 2, AIN4 |
 | PB4 | ACC_INT | MSA3S02 INT1 (push-pull by default, polarity via reg 0x20) |
-| PB7 | — | UART0 TX for logs |
+| PB7 | USB_PRESENT_N | USB present = low (also UART0 TX on TP1, not used for logs) |
 | PB12/PB13 | SDA/SCL | OLED 0x3C, MSA3S02 0x62 |
-| PA4, PA15 | — | free |
+| PA4 | — | free |
+| PA15 | — | free |
 # citizenbadge
 # citizenbadge

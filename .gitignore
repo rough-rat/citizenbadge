@@ -19,3 +19,4 @@ fp-info-cache
 /test-fw/
 
 **/gerber/**
+**/production_files/**

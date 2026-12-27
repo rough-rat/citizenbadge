@@ -15,6 +15,7 @@
 //! oled cfg C R M        RAM geometry: first column C, row offset R, COM pins M (hex, 12 or 02)
 //! play [NAME|stop]      play a tune (no name: list them)
 //! tone HZ [MS]          one tone (default 500 ms), e.g. `tone 2700` (the buzzer's resonance)
+//! sweep FROM TO [MS]    glide between two frequencies (default 150 ms), e.g. `sweep 800 3000 150`
 //! off                   switch the badge off (soft off while on USB)
 //! reboot                restart (on battery this may switch the badge off, see README)
 //! boot                  restart into the USB bootloader (wchisp)
@@ -108,7 +109,7 @@ async fn run(cmd: &str, info: &Info, out: &mut Reply) -> Then {
     let mut then = Then::Nothing;
     let mut words = cmd.split_ascii_whitespace();
     let r = match words.next().unwrap_or("") {
-        "help" => out.write_str("help info bat mode N [sub] tilt near acc oled on|off|cfg C R M play [NAME|stop] tone HZ [MS] off reboot boot"),
+        "help" => out.write_str("help info bat mode N [sub] tilt near acc oled on|off|cfg C R M play [NAME|stop] tone HZ [MS] sweep FROM TO [MS] off reboot boot"),
         "info" => {
             let m = info.mac;
             let up = Instant::now().as_secs();
@@ -196,6 +197,22 @@ async fn run(cmd: &str, info: &Info, out: &mut Reply) -> Then {
                     out.write_str("OK")
                 }
                 _ => out.write_str("ERR tone HZ (20..20000) [MS]"),
+            }
+        }
+        "sweep" => {
+            let mut number = || words.next().and_then(|w| w.parse::<u32>().ok());
+            let (from, to) = (number(), number());
+            let ms = number().unwrap_or(150);
+            match (from, to) {
+                (Some(from), Some(to))
+                    if buzzer::SWEEP_HZ.contains(&from)
+                        && buzzer::SWEEP_HZ.contains(&to)
+                        && buzzer::SWEEP_MS.contains(&ms) =>
+                {
+                    buzzer::sweep(from, to, ms);
+                    out.write_str("OK")
+                }
+                _ => out.write_str("ERR sweep FROM TO (100..8000 Hz) [MS] (5..10000)"),
             }
         }
         "off" => {

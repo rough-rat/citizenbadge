@@ -10,19 +10,27 @@
 //! amplifier board), the timer output is disabled between notes, and the GPIO level under it is
 //! low. [`force_off`] is also called from the fatal-error hook.
 //!
+//! **Sweeps** ([`sweep`]) change the frequency in TMR1's cycle-end interrupt, once per PWM cycle: a
+//! square wave can't change pitch faster. Don't restart the timer at a fixed fast rate instead: if
+//! that is shorter than the on-time, the gate never goes low (DC through the coil).
+//!
 //! Supported ABC: what `abc-note-stream` parses (C major / A minor, `,` and `'` octaves, note
 //! lengths as single digits, `z`/`x` rests). Note lengths are multiples of the tune's `L:` unit,
 //! and the tempo is given per tune as [`Tune::unit_ms`] (the parser doesn't read `Q:`).
 
+use core::cell::RefCell;
 use core::sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed};
 
 use abc_note_stream::AbcIter;
 use ch58x_hal as hal;
 use ch58x_rs_kit::log;
+use critical_section::Mutex;
 use embassy_futures::select::{select, Either};
 use embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex;
 use embassy_sync::signal::Signal;
 use embassy_time::Timer;
+use hal::interrupt::Interrupt as _;
+use libm::{exp2f, log2f};
 
 /// PWM duty in 1/1000 (time the coil is on). 50 % is the loudest; R47 is rated for it on USB.
 const MAX_DUTY: u32 = 500;
@@ -93,6 +101,7 @@ pub fn find(name: &str) -> Option<&'static Tune> {
 enum Cmd {
     Play(&'static Tune),
     Tone { hz: u32, ms: u32 },
+    Sweep { from: u32, to: u32, ms: u32 },
     Stop,
 }
 
@@ -107,6 +116,12 @@ pub fn play(tune: &'static Tune) {
 /// One tone, `hz` for `ms`.
 pub fn tone(hz: u32, ms: u32) {
     CMD.signal(Cmd::Tone { hz, ms });
+}
+
+/// Glide from `from` to `to` Hz in `ms`, evenly in pitch (octaves). Clamped to [`SWEEP_HZ`] and
+/// [`SWEEP_MS`].
+pub fn sweep(from: u32, to: u32, ms: u32) {
+    CMD.signal(Cmd::Sweep { from, to, ms });
 }
 
 pub fn stop() {
@@ -159,9 +174,16 @@ fn tone_on(hz: u32, duty: u32) {
     let hz = hz.clamp(MIN_HZ, MAX_HZ);
     let end = hal::sysctl::clocks().hclk.to_Hz() / hz;
     let high = end * duty.min(MAX_DUTY) / 1000;
+    sweep_irq(false);
+    start_pwm(end, high);
+}
+
+/// Restart the PWM with a new cycle: `high` clocks on, then off until `end`.
+fn start_pwm(end: u32, high: u32) {
     let tmr = unsafe { &*hal::pac::TMR1::PTR };
     unsafe {
         tmr.ctrl_mod().write(|w| w.tmr_all_clear().set_bit()); // stop, empty the FIFO
+        tmr.int_flag().write(|w| w.tmr_if_cyc_end().set_bit()); // write 1 to clear
         tmr.cnt_end().write(|w| w.cnt_end().bits(end));
         tmr.ctrl_mod().write(|w| {
             w.tmr_all_clear()
@@ -183,8 +205,102 @@ fn tone_on(hz: u32, duty: u32) {
 
 /// Timer stopped, output disabled: PA10 follows its GPIO level (low). Safe from any context.
 pub fn force_off() {
+    sweep_irq(false); // first, or the interrupt could start the PWM again
     let tmr = unsafe { &*hal::pac::TMR1::PTR };
     tmr.ctrl_mod().write(|w| w.tmr_all_clear().set_bit());
+}
+
+/// Sweep frequencies: every cycle is an interrupt, and wakes the executor. 8 kHz bounds that load.
+pub const SWEEP_HZ: core::ops::RangeInclusive<u32> = 100..=8_000;
+pub const SWEEP_MS: core::ops::RangeInclusive<u32> = 5..=10_000;
+/// The pitch curve is calculated at the start for this many equal steps in time (the CPU has no
+/// FPU); the interrupt interpolates between them.
+const STEPS: usize = 16;
+
+struct Sweep {
+    /// PWM cycle in clocks at the start of each step, and at the end.
+    cycles: [u32; STEPS + 1],
+    /// Length of a step in clocks.
+    step: u32,
+    /// Clocks played so far, including the running cycle.
+    elapsed: u32,
+}
+
+impl Sweep {
+    /// PWM cycle in clocks at `elapsed`, `None` when the sweep is over.
+    fn cycle_now(&self) -> Option<u32> {
+        let i = (self.elapsed / self.step) as usize;
+        if i >= STEPS {
+            return None;
+        }
+        let (a, b) = (self.cycles[i] as i32, self.cycles[i + 1] as i32);
+        let part = (self.elapsed % self.step / (self.step / 256)).min(256) as i32;
+        // at most 600 000 clocks (100 Hz) * 256: fits
+        Some((a + (b - a) * part / 256) as u32)
+    }
+}
+
+static SWEEP: Mutex<RefCell<Option<Sweep>>> = Mutex::new(RefCell::new(None));
+
+/// TMR1's cycle-end interrupt, only used by sweeps.
+fn sweep_irq(on: bool) {
+    let tmr = unsafe { &*hal::pac::TMR1::PTR };
+    tmr.inter_en().write(|w| w.tmr_ie_cyc_end().bit(on));
+}
+
+fn sweep_on(from: u32, to: u32, ms: u32) {
+    if crate::power::shutting_down() {
+        return;
+    }
+    let hclk = hal::sysctl::clocks().hclk.to_Hz();
+    let octaves = log2f(to as f32 / from as f32);
+    let cycles = core::array::from_fn(|i| {
+        let hz = from as f32 * exp2f(octaves * i as f32 / STEPS as f32);
+        (hclk as f32 / hz) as u32
+    });
+    let first = cycles[0];
+    force_off();
+    critical_section::with(|cs| {
+        SWEEP.borrow_ref_mut(cs).replace(Sweep {
+            cycles,
+            step: hclk / 1000 * ms / STEPS as u32,
+            elapsed: first,
+        });
+        start_pwm(first, first / 2);
+        sweep_irq(true);
+    });
+    unsafe { hal::interrupt::TMR1::enable() };
+}
+
+/// End of a PWM cycle: start the next one with its own length, or stop at the end of the sweep.
+fn next_cycle() {
+    let tmr = unsafe { &*hal::pac::TMR1::PTR };
+    if tmr.inter_en().read().tmr_ie_cyc_end().bit_is_clear() {
+        return; // was still pending when the sweep was stopped; the timer isn't ours any more
+    }
+    critical_section::with(|cs| {
+        let mut sweep = SWEEP.borrow_ref_mut(cs);
+        let next = sweep.as_mut().and_then(|s| s.cycle_now().map(|cycle| (s, cycle)));
+        let Some((s, cycle)) = next else {
+            force_off();
+            *sweep = None;
+            return;
+        };
+        // The timer has already begun another cycle, with the gate high: restarting it now would
+        // make this on-time longer by the interrupt's latency, so take that off.
+        let late = tmr.count().read().bits().min(cycle / 4);
+        start_pwm(cycle - late, cycle / 2 - late);
+        s.elapsed += cycle;
+    });
+}
+
+#[qingke_rt::interrupt]
+fn TMR1() {
+    // Masked until `mret`, as in the HAL's SysTick handler: a nested interrupt would leave
+    // interrupts disabled for good.
+    let irq_before = qingke::register::gintenr::set_disable();
+    next_cycle();
+    unsafe { qingke::register::gintenr::write(irq_before & !0x8) };
 }
 
 /// Wait `ms`, or return the command that interrupts the wait.
@@ -203,6 +319,15 @@ async fn run(cmd: Cmd) -> Option<Cmd> {
             PLAYING.store(true, Relaxed);
             tone_on(hz, MAX_DUTY);
             wait(ms).await
+        }
+        Cmd::Sweep { from, to, ms } => {
+            let clamp = |hz: u32| hz.clamp(*SWEEP_HZ.start(), *SWEEP_HZ.end());
+            let ms = ms.clamp(*SWEEP_MS.start(), *SWEEP_MS.end());
+            PLAYING.store(true, Relaxed);
+            sweep_on(clamp(from), clamp(to), ms);
+            // The interrupt ends it. Wait a little longer: embassy's clock runs 0.4 % fast, and the
+            // last cycle is played to its end. The player then switches off in any case.
+            wait(ms + ms / 100 + 12).await
         }
         Cmd::Play(tune) => {
             let notes = match AbcIter::new(tune.abc, 0) {

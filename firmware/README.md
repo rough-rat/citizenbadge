@@ -100,6 +100,7 @@ NUS console (any BLE serial terminal, or nRF Connect; subscribe to TX), one comm
 | `oled cfg C R M` | OLED RAM geometry: first column C, row offset R, COM pins M (hex) |
 | `play` / `play NAME` / `play stop` | list tunes / play one / stop |
 | `tone HZ [MS]` | one tone, e.g. `tone 2700` (buzzer resonance) |
+| `sweep FROM TO [MS]` | glide between two frequencies, e.g. `sweep 800 3000 150` |
 | `off` | switch off (soft off while on USB) |
 | `reboot` | soft reset |
 | `boot` | ROM USB bootloader |
@@ -147,6 +148,10 @@ single-digit lengths.
 Unlike papajbadge (which fed an amplifier), the PWM must **idle low**: PA10 high without PWM puts
 ~150-190 mA of DC through the coil and R47. Polarity is "default low", the timer is stopped
 between notes, shutdown and the fatal handler stop it.
+
+Sweeps (`buzzer::sweep`, 100 to 8000 Hz) set a new frequency in TMR1's cycle-end interrupt, once per
+PWM cycle, evenly in pitch. Not bench-tested yet. The timer must not be restarted at a fixed fast rate
+instead: if that is shorter than the on-time, PA10 stays high.
 
 The battery monitor postpones readings while a tune plays (at most 10 s), so the buzzer's
 load doesn't trigger the cutoff.
