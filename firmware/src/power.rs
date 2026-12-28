@@ -22,7 +22,7 @@
 //! only an input. Logs go to USB CDC.
 
 use core::cell::RefCell;
-use core::sync::atomic::{AtomicBool, Ordering::Relaxed};
+use core::sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed};
 
 use ch58x_hal as hal;
 use ch58x_rs_kit::log;
@@ -33,7 +33,9 @@ use hal::gpio::{Input, Output};
 use hal::peripherals::{PA12, PA13, PA5, PA8, PB7};
 
 /// Hold time of the power button that switches the badge off.
-pub const OFF_HOLD: Duration = Duration::from_millis(2000);
+pub const OFF_HOLD: Duration = Duration::from_millis(800);
+/// The badge switches itself off this long after it was started or a button was last pressed.
+const AUTO_OFF: Duration = Duration::from_secs(5 * 3600);
 /// USB presence poll period.
 const USB_POLL: Duration = Duration::from_millis(20);
 
@@ -48,10 +50,12 @@ static LED_PIN: Mutex<CriticalSectionRawMutex, RefCell<Option<Output<'static, PA
 static HOLDING: AtomicBool = AtomicBool::new(false);
 /// USB (VBUS) present, debounced.
 static USB: AtomicBool = AtomicBool::new(false);
-/// The display wants OLED_VBAT on (only while USB is absent, see `oled`).
+/// The display wants OLED_VBAT on (on USB only for a while, see `oled`).
 static VBAT_FOR_DISPLAY: AtomicBool = AtomicBool::new(false);
 /// A battery measurement wants OLED_VBAT on (it also powers the R49/R50 divider).
 static VBAT_FOR_MEASUREMENT: AtomicBool = AtomicBool::new(false);
+/// When a button was last pressed, in seconds since the start.
+static LAST_USE: AtomicU32 = AtomicU32::new(0);
 /// [`shutdown`] has started: nothing may switch anything back on.
 static SHUTTING_DOWN: AtomicBool = AtomicBool::new(false);
 
@@ -63,8 +67,8 @@ pub enum Reason {
     LowBattery,
     /// Battery below the start-up threshold, see `battery`.
     LowBatteryAtBoot,
-    /// `off` on the console.
-    Console,
+    /// Not used for [`AUTO_OFF`].
+    AutoOff,
 }
 
 impl Reason {
@@ -73,7 +77,7 @@ impl Reason {
             Reason::Button => "power button",
             Reason::LowBattery => "battery low",
             Reason::LowBatteryAtBoot => "battery too low to start",
-            Reason::Console => "console command",
+            Reason::AutoOff => "auto off",
         }
     }
 }
@@ -140,8 +144,8 @@ fn update_vbat() {
     });
 }
 
-/// OLED_VBAT for the display. The caller (`oled`) keeps the panel's power sequence and
-/// never asks for it while USB is present.
+/// OLED_VBAT for the display. The caller (`oled`) keeps the panel's power sequence, and
+/// switches it off after a while on USB.
 pub fn set_vbat_for_display(on: bool) {
     VBAT_FOR_DISPLAY.store(on && !shutting_down(), Relaxed);
     update_vbat();
@@ -181,7 +185,8 @@ pub async fn usb_monitor(pin: Input<'static, PB7>) -> ! {
         if now == last && now != USB.load(Relaxed) {
             USB.store(now, Relaxed);
             if now {
-                log!("USB connected{}", if crate::oled::ON_USB { "" } else { ": OLED off while charging" });
+                crate::oled::wake();
+                log!("USB connected");
             } else {
                 log!("USB disconnected{}", if holding() { "" } else { ": not switched on, power goes now" });
             }
@@ -260,6 +265,27 @@ pub async fn button_task(button: Input<'static, PA12>) -> ! {
 
 // ---------------------------------------------------------------------------------------------
 // Shutdown
+
+/// The badge is being used: count [`AUTO_OFF`] from now.
+pub fn restart_auto_off() {
+    LAST_USE.store(Instant::now().as_secs() as u32, Relaxed);
+}
+
+/// Switches the badge off after [`AUTO_OFF`] without a button press. Also on USB (soft off), where
+/// it lets the charger finish.
+#[embassy_executor::task]
+pub async fn auto_off_task() {
+    loop {
+        let off_at = Instant::from_secs(LAST_USE.load(Relaxed) as u64) + AUTO_OFF;
+        if Instant::now() >= off_at {
+            break;
+        }
+        Timer::at(off_at).await;
+    }
+    if !shutting_down() {
+        shutdown(Reason::AutoOff).await;
+    }
+}
 
 /// Switch the badge off. Order (README "Battery sensing"): display off → OLED_VBAT off →
 /// display power-down delay → PWR_HOLD low.

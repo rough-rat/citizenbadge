@@ -1,8 +1,8 @@
 //! Firmware for the 40c3 badge (CH582F, 60 x 32 OLED, MSA3S02 accelerometer, LiPo).
 //!
-//! Bring-up firmware: power control and the low-battery cutoff (`power`, `battery`), logs on
-//! USB CDC, a console over the Nordic UART Service (`console`), the OLED views (`oled`), other badges nearby (`nearby`),
-//! modes and the second button (`modes`), sound by orientation (`tilt`),
+//! Power control and the low-battery cutoff (`power`, `battery`), logs on
+//! USB CDC, a console over the Nordic UART Service (`console`), the OLED views (`oled`),
+//! modes and the second button (`modes`), sound by orientation (`tilt`), shake detection (`shake`),
 //! the accelerometer (`accel`) and ABC melodies on the buzzer (`buzzer`).
 //!
 //! Pins (from the netlist; the README's pin table had PA4/PB7 swapped):
@@ -34,9 +34,9 @@ mod bus;
 mod buzzer;
 mod console;
 mod modes;
-mod nearby;
 mod oled;
 mod power;
+mod shake;
 mod text;
 mod tilt;
 
@@ -145,6 +145,7 @@ async fn app_main(spawner: Spawner) -> ! {
     }
     spawner.must_spawn(power::button_task(button));
     spawner.must_spawn(battery::monitor());
+    spawner.must_spawn(power::auto_off_task());
 
     // --- I2C: OLED and accelerometer ----------------------------------------------------------
     let mut i2c_config = hal::i2c::Config::default();
@@ -159,6 +160,7 @@ async fn app_main(spawner: Spawner) -> ! {
     spawner.must_spawn(accel::tap_task(Input::new(p.PB4, Pull::None))); // INT1 is push-pull
     spawner.must_spawn(oled::display_task());
     spawner.must_spawn(tilt::task());
+    spawner.must_spawn(shake::task());
     spawner.must_spawn(modes::button_task(Input::new(p.PB22, Pull::Up)));
 
     // --- BLE: peripheral with the Nordic UART Service and the Battery Service ----------------
@@ -181,11 +183,9 @@ async fn app_main(spawner: Spawner) -> ! {
         devinfo_init();
         ch58x_rs_kit::ble_periph::battery_service::battery_init();
         nus::init();
-        nearby::init(mac); // replaces the kit's advertisement
     }
     set_advertising_interval(ADV_INTERVAL);
     set_connection_parameters(12, 24, 0); // 15..30 ms, responsive console
-    spawner.must_spawn(nearby::scan_task(task_id));
     spawner.must_spawn(console::console(console::Info { name, mac, reset_cause: hal::wdog::reset_cause() }));
 
     // Reset when the firmware hangs (0.56 s at 60 MHz, fed by the executor). On battery a reset

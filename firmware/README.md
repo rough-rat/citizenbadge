@@ -18,7 +18,7 @@ cargo run --release      # build and flash (USB if possible, else wlink)
 CDC port and flashes with `wchisp`; or uses `wchisp` when the bootloader is already on USB (hold
 BOOT, SW9, while plugging in); otherwise `wlink`. Force with `FLASH_WITH=usb|wlink`.
 
-Bring-up build without the low-battery shutdown (it still measures and logs):
+Test build without the low-battery shutdown (it still measures and logs):
 
 ```sh
 cargo run --release --features no-battery-cutoff
@@ -52,22 +52,27 @@ log shows up when you connect; on battery without USB there are no logs.
 ## Modes
 
 A short press of the power button goes to the next mode. The second button (SW9, BOOT) switches
-between the mode's main view and its submode. Code: `src/modes.rs`, drawing in `src/oled.rs`.
+between the views of modes 2 and 3. Code: `src/modes.rs`, drawing in `src/oled.rs`.
 
-| Mode | Main view | Submode |
-|---|---|---|
-| 1 Nearby | eye | this badge's ID, how many badges it sees, and their IDs with signal strength (dBm and a bar), strongest first, three per page |
-| 2 | eye (a different one later) | debug info in a 1 px frame: uptime, battery, USB, PWR_HOLD, BLE connection |
-| 3 Sound | eye | yaw, pitch, roll, frequency and loudness |
+| Mode | View |
+|---|---|
+| 1 Main | an eye animation, `eye_confused` while the badge is shaken |
+| 2 Audio | `eye_music`; second button: yaw, pitch, roll, frequency and loudness |
+| 3 Info | debug info in a 1 px frame: uptime, battery, USB, PWR_HOLD, BLE connection; second button: link to the project on GitHub, then the rat (`roughrat.pxo`) |
 
-**The eye** stands still, and moves while at least one other badge is around. It is the Pixelorama
-project `../assets/eye.pxo`, converted by `build.rs` (save it and rebuild, no export needed); the
-first frame is the still picture. Drawn pixels are lit, whatever their colour; hidden layers are left
+**Main mode** loops one of the animations in `../assets/random/`, picked at random (add or
+remove files there and rebuild). Shaking the badge
+shows `eye_confused` and plays a tone, its frequency from the pitch as in audio mode
+at a fixed 15 % loudness (`SHAKE_LOUDNESS` in `src/tilt.rs`), until 0.3 s after the shaking; then a different one. The next shake
+counts 2 s after that (`COOLDOWN`). The sensitivity is `THRESHOLD` in `src/shake.rs`.
+
+**The animations** are the Pixelorama projects in `../assets/`, converted by `build.rs` (save them and
+rebuild, no export needed). Drawn pixels are lit, whatever their colour; hidden layers are left
 out. A frame with duration 1.0 is shown for 250 ms (`FRAME_MS` in `build.rs`; the project's FPS is
 ignored), 8.0 for 2 s. The canvas must be 60 x 32, with plain pixel layers only: no groups, blend modes,
 clipping masks or effects.
 
-**Sound mode** (`src/tilt.rs`) plays the badge's orientation, in the main view and the submode. Roll,
+**Audio mode** (`src/tilt.rs`) plays the badge's orientation, in both views. Roll,
 around the badge's long axis, is the loudness: silent up to 10 degrees, full from 60. Pitch is the
 frequency, +-1.5 octaves around 1 kHz. They don't influence each other. Held upright (pitch over 78
 degrees), roll can't be measured and the loudness stays as it was. Yaw is only displayed: the
@@ -80,44 +85,38 @@ Advertises as `40c3-XXXX` (last two bytes of the factory MAC) every 500 ms, conn
 with the Nordic UART Service UUID in the advertisement. Services: Device Information, Battery
 (0x180F: level % and voltage), NUS.
 
-Badges find each other with `src/nearby.rs`: each one advertises a marker (manufacturer data
-`FF FF 40 C3 01 00 00 00`; the last 3 bytes are free) and scans for it 50 % of the time, also while a
-console is connected. Up to 24 badges are listed; one not heard for 10 s is dropped. Firmware
-without the marker isn't detected.
-
-NUS console (any BLE serial terminal, or nRF Connect; subscribe to TX), one command per line:
+NUS console (any BLE serial terminal, or nRF Connect; subscribe to TX), one command per line. Anyone
+in range can use it without pairing, so there are no commands to switch the badge off, restart it or
+disable the display. Flashing works over USB only.
 
 | Command | |
 |---|---|
 | `help` | list commands |
 | `info` | name, firmware, MAC, uptime, reset cause, USB/hold/OLED state, last battery mV |
 | `bat` | measure now: mV, %, raw ADC code (for calibration) |
-| `mode N [sub]` | go to mode N (1..3), or its submode |
-| `tilt` | yaw, pitch, roll and the tone (mode 3) |
-| `near` | badges nearby with signal strength (dBm) |
+| `mode N [VIEW]` | go to mode N (1..3), and its view VIEW (default 1) |
+| `tilt` | yaw, pitch, roll and the tone (mode 2) |
 | `acc` | accelerometer sample, mg |
-| `oled on` / `oled off` | allow / forbid the display |
-| `oled cfg C R M` | OLED RAM geometry: first column C, row offset R, COM pins M (hex) |
 | `play` / `play NAME` / `play stop` | list tunes / play one / stop |
 | `tone HZ [MS]` | one tone, e.g. `tone 2700` (buzzer resonance) |
 | `sweep FROM TO [MS]` | glide between two frequencies, e.g. `sweep 800 3000 150` |
-| `off` | switch off (soft off while on USB) |
-| `reboot` | soft reset |
-| `boot` | ROM USB bootloader |
 
 ## Power
 
 See the module docs in `src/power.rs` and `src/battery.rs`, and the project README.
 
 - **Switch on:** press the power button. The firmware sets PWR_HOLD (PA5) as soon as it runs.
-- **Switch off:** hold the button 2 s. Display off → OLED VBAT off → 100 ms → PWR_HOLD low; the
+- **Switch off:** hold the button 0.8 s. Display off → OLED VBAT off → 100 ms → PWR_HOLD low; the
   LDO turns off when the button is released.
+- **Auto off:** 5 h after the last button press, or after the start if none was pressed (`AUTO_OFF` in
+  `src/power.rs`). On USB too (soft off). A mode change from the console counts as a button press.
 - **USB plugged in while off:** the badge boots but does *not* set PWR_HOLD ("charging boot"):
   unplugging switches it off. A short press switches it on for real.
-- **USB present:** the display stays on for now (`ON_USB` in `src/oled.rs`), except with the cell below
-  the cutoff. Its VBAT comes from the cell and can keep the charger from terminating: set `ON_USB` to
-  `false` for a release. Off on USB = "soft off" (display off, no advertising) until unplugged or the
-  button is pressed (reboot, on).
+- **USB present:** the display switches off after 1 min (`ON_USB` in `src/oled.rs`), because its VBAT
+  comes from the cell and can keep the charger from terminating. A shake, a button press or plugging in
+  switches it on for another minute. It stays off while the cell is below the cutoff.
+- **Off on USB** = "soft off" (display off, no advertising) until unplugged or the button is pressed
+  (reboot, on).
 
 ### Low-battery cutoff
 
@@ -156,25 +155,22 @@ instead: if that is shorter than the on-time, PA10 stays high.
 The battery monitor postpones readings while a tune plays (at most 10 s), so the buzzer's
 load doesn't trigger the cutoff.
 
-## Bring-up checklist
+## New board checklist
 
 1. Probe power (WCH-LinkE, J100) first, flash with `FLASH_WITH=wlink`; then USB. Open the CDC
    port: the buffered boot log appears. Check `LSI calibrated: ~32000 Hz`.
-2. USB detection: `USB connected` logged, OLED stays off. Unplug (with the badge switched on):
-   `USB disconnected`, OLED comes on.
+2. USB detection: `USB connected` logged, `OLED off` a minute later. Unplug (with the badge switched
+   on): `USB disconnected`, OLED comes on.
 3. Battery: compare `bat` against a multimeter on LIPO+; set the calibration constants.
-4. OLED: go to the submode of mode 2 (debug info), which has a 1 px frame. The RAM offsets are **guesses** (column 34, row 0, COM 0x12; the panel
-   datasheet wasn't available): adjust with `oled cfg` until the frame touches all four edges,
-   then make the values the defaults in `src/oled.rs`. Upside down: swap `0xA1, 0xC8` for
-   `0xA0, 0xC0` in `init_panel`.
+4. OLED: go to mode 3 (debug info), which has a 1 px frame. It must touch all four edges; otherwise
+   adjust `COL_OFFSET`, `ROW_OFFSET` and `COM_PINS` in `src/oled.rs`. Upside down: swap `0xA1, 0xC8`
+   for `0xA0, 0xC0` in `init_panel`.
 5. Accelerometer: `Accel: MSA3S02 OK ... |a|^2 ≈ 1000000` at boot, taps logged, `acc`.
 6. Buzzer: `tone 2700`, `play hello`, `play barka`, `play stop`. Check that PA10 is low and the
    buzzer silent (no DC through R47) after each.
 7. Power: button on/off on battery; charging boot; short press on USB then unplug (stays on).
 8. Cutoff: bench supply on the battery connector, ramp down: below 3.6 V the badge must switch
    itself off within ~6 s; below 3.7 V it must refuse to start.
-9. Check whether `reboot` on battery survives (PA5 floats during reset; VDD may or may not hold
-   up until the new boot sets it again). If it switches off, that's acceptable but document it.
 
 ## Known gaps
 

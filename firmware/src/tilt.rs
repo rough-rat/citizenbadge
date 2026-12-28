@@ -1,5 +1,6 @@
-//! Sound mode: the buzzer plays the badge's orientation. Roll is the loudness, pitch the frequency,
-//! and neither influences the other.
+//! Audio mode: the buzzer plays the badge's orientation. Roll is the loudness, pitch the frequency,
+//! and neither influences the other. While the badge is shaken in the main mode (`shake`), it plays
+//! too, semi-random sounds: the frequency from the pitch, at a fixed loudness ([`SHAKE_LOUDNESS`]).
 //!
 //! The accelerometer (on the back) only measures where down is, so there are two independent
 //! angles, not three:
@@ -24,7 +25,7 @@ use embassy_time::Timer;
 use libm::{atan2f, exp2f, hypotf};
 
 use crate::modes::{self, Mode};
-use crate::{accel, buzzer, power};
+use crate::{accel, buzzer, power, shake};
 
 /// Silent up to this roll, degrees.
 const DEAD_ZONE: f32 = 10.0;
@@ -38,6 +39,9 @@ const PITCH_OCTAVES: f32 = 1.5;
 /// Roll is kept while less than this part of gravity is across the long axis: 0.2 is a pitch of
 /// more than 78 degrees.
 const UPRIGHT: f32 = 0.2;
+
+/// Loudness while the badge is shaken in the main mode, 0..=100.
+const SHAKE_LOUDNESS: u32 = 15;
 
 const POLL_MS: u64 = 20;
 /// Weight of a new sample in the average (hand tremor, noise): settles in ~0.1 s.
@@ -56,7 +60,7 @@ pub struct Tilt {
 
 static LATEST: Mutex<CriticalSectionRawMutex, Cell<Option<Tilt>>> = Mutex::new(Cell::new(None));
 
-/// Latest orientation; `None` outside of sound mode or without an accelerometer.
+/// Latest orientation; `None` while not playing or without an accelerometer.
 pub fn latest() -> Option<Tilt> {
     LATEST.lock(|l| l.get())
 }
@@ -92,7 +96,12 @@ pub async fn task() -> ! {
     let (mut roll, mut loudness) = (0.0, 0.0);
     loop {
         Timer::after_millis(POLL_MS).await;
-        let sample = if modes::mode() == Mode::Sound && !power::shutting_down() {
+        let playing = match modes::mode() {
+            Mode::Audio => true,
+            Mode::Main => shake::active(),
+            Mode::Info => false,
+        };
+        let sample = if playing && !power::shutting_down() {
             accel::sample().await.ok()
         } else {
             None
@@ -102,7 +111,10 @@ pub async fn task() -> ! {
             let old = gravity.unwrap_or(new);
             core::array::from_fn(|i| old[i] + (new[i] - old[i]) * SMOOTHING)
         });
-        let tilt = gravity.map(|g| tilt(g, &mut roll, &mut loudness));
+        let mut tilt = gravity.map(|g| tilt(g, &mut roll, &mut loudness));
+        if let (Some(t), Mode::Main) = (&mut tilt, modes::mode()) {
+            t.loudness = SHAKE_LOUDNESS;
+        }
         LATEST.lock(|l| l.set(tilt));
         match tilt {
             Some(t) => buzzer::live(t.hz, t.loudness),

@@ -15,7 +15,29 @@ fn main() {
     println!("cargo:rerun-if-changed=build.rs");
 
     let out = PathBuf::from(env::var("OUT_DIR").unwrap());
-    convert_animation(&dir.join("../assets/eye.pxo"), "EYE", &out.join("eye.rs"));
+    let assets = dir.join("../assets");
+    let mut code = convert_animation(&assets.join("eye_confused.pxo"), "EYE_CONFUSED");
+    code += &convert_animation(&assets.join("eye_music.pxo"), "EYE_MUSIC");
+    code += &convert_animation(&assets.join("roughrat.pxo"), "ROUGHRAT");
+
+    // every project in assets/random, whatever its name
+    let random = assets.join("random");
+    println!("cargo:rerun-if-changed={}", random.display()); // files added or removed
+    let mut files: Vec<PathBuf> = fs::read_dir(&random)
+        .unwrap_or_else(|e| panic!("{}: {e}", random.display()))
+        .map(|entry| entry.unwrap().path())
+        .filter(|path| path.extension().is_some_and(|e| e == "pxo"))
+        .collect();
+    files.sort();
+    assert!(!files.is_empty(), "{}: no .pxo files", random.display());
+    let mut list = String::new();
+    for (i, file) in files.iter().enumerate() {
+        code += &convert_animation(file, &format!("RANDOM_{i}"));
+        let name = file.file_stem().unwrap().to_str().unwrap();
+        writeln!(list, "    ({name:?}, &RANDOM_{i}),").unwrap();
+    }
+    writeln!(code, "/// File name and animation.\nstatic MOODS: [(&str, Animation); {}] = [\n{list}];", files.len()).unwrap();
+    fs::write(out.join("eyes.rs"), code).unwrap();
 }
 
 /// Display size, as in src/oled.rs (the generated code only compiles if they agree).
@@ -30,7 +52,7 @@ const FRAME_MS: f64 = 250.0;
 /// A .pxo is a zip: `data.json`, and per frame and layer the raw RGBA pixels, cropped to the
 /// drawn area. A pixel is lit where the visible layers together are at least half opaque,
 /// whatever the colour. Only plain pixel layers are supported, anything else stops the build.
-fn convert_animation(src: &Path, name: &str, dst: &Path) {
+fn convert_animation(src: &Path, name: &str) -> String {
     println!("cargo:rerun-if-changed={}", src.display());
     let file = File::open(src).unwrap_or_else(|e| panic!("{}: {e}", src.display()));
     let mut zip = zip::ZipArchive::new(file).unwrap_or_else(|e| panic!("{}: {e}", src.display()));
@@ -83,8 +105,7 @@ fn convert_animation(src: &Path, name: &str, dst: &Path) {
         assert!((1.0..=65535.0).contains(&ms), "{}: frame {}: {ms} ms, must be 1..=65535", src.display(), f + 1);
         writeln!(code, "    ({ms}, Frame({bits:?})),").unwrap();
     }
-    code += "];\n";
-    fs::write(dst, code).unwrap();
+    code + "];\n"
 }
 
 fn read(zip: &mut zip::ZipArchive<File>, name: &str) -> Vec<u8> {

@@ -1,5 +1,8 @@
 //! Text console over the Nordic UART Service (any "BLE serial terminal" app, or nRF Connect).
 //!
+//! Anyone in range can connect, without pairing: no command here may switch the badge off, restart it
+//! or make it unusable.
+//!
 //! One command per line (`\r` or `\n` ends it; backspace edits). Replies are sent as
 //! notifications, so subscribe to the TX characteristic first. Every command is also logged.
 //!
@@ -7,18 +10,12 @@
 //! help                  list commands
 //! info                  name, address, firmware, uptime, reset cause, power state, battery
 //! bat                   measure the battery now: mV, %, raw ADC code (for calibration)
-//! mode N [sub]          go to mode N (1..3), or its submode (as the buttons do)
-//! tilt                  yaw, pitch, roll and the tone they make (sound mode only)
-//! near                  badges nearby: ID and signal strength (dBm), strongest first
+//! mode N [VIEW]         go to mode N (1..3), view VIEW (default 1; mode 2 has 2, mode 3 has 3)
+//! tilt                  yaw, pitch, roll and the tone they make (mode 2 only)
 //! acc                   one accelerometer sample in mg
-//! oled on|off           allow / forbid the display (off on USB unless oled::ON_USB)
-//! oled cfg C R M        RAM geometry: first column C, row offset R, COM pins M (hex, 12 or 02)
 //! play [NAME|stop]      play a tune (no name: list them)
 //! tone HZ [MS]          one tone (default 500 ms), e.g. `tone 2700` (the buzzer's resonance)
 //! sweep FROM TO [MS]    glide between two frequencies (default 150 ms), e.g. `sweep 800 3000 150`
-//! off                   switch the badge off (soft off while on USB)
-//! reboot                restart (on battery this may switch the badge off, see README)
-//! boot                  restart into the USB bootloader (wchisp)
 //! ```
 
 use core::fmt::Write as _;
@@ -26,10 +23,10 @@ use core::fmt::Write as _;
 use ch58x_hal as hal;
 use ch58x_rs_kit::ble_periph::nus;
 use ch58x_rs_kit::log;
-use embassy_time::{Instant, Timer};
+use embassy_time::Instant;
 
 use crate::text::Line;
-use crate::{accel, battery, buzzer, modes, nearby, oled, power, tilt};
+use crate::{accel, battery, buzzer, modes, oled, power, tilt};
 
 pub struct Info {
     pub name: Line<20>,
@@ -38,33 +35,6 @@ pub struct Info {
 }
 
 type Reply = Line<240>;
-
-/// What a command does after its reply has been sent.
-enum Then {
-    Nothing,
-    Off,
-    Reboot,
-    Bootloader,
-}
-
-impl Then {
-    async fn run(self) {
-        match self {
-            Then::Nothing => {}
-            Then::Off => power::shutdown(power::Reason::Console).await,
-            Then::Reboot => {
-                log!("Console: reboot");
-                Timer::after_millis(200).await; // reply and log out
-                unsafe { hal::soft_reset() }
-            }
-            Then::Bootloader => {
-                log!("Console: entering the USB bootloader");
-                Timer::after_millis(200).await;
-                ch58x_rs_kit::bootloader::enter()
-            }
-        }
-    }
-}
 
 #[embassy_executor::task]
 pub async fn console(info: Info) -> ! {
@@ -84,13 +54,12 @@ pub async fn console(info: Info) -> ! {
                     }
                     log!("nus> {}", line.as_str());
                     let mut reply = Reply::new();
-                    let then = run(line.as_str(), &info, &mut reply).await;
+                    run(line.as_str(), &info, &mut reply).await;
                     let _ = reply.write_str("\r\n");
                     if let Err(e) = nus::send(packet.session, reply.as_bytes()).await {
                         log!("NUS: reply not sent ({:?})", e);
                     }
                     line.clear();
-                    then.run().await;
                 }
                 8 | 127 => line.pop(),
                 b => {
@@ -101,15 +70,10 @@ pub async fn console(info: Info) -> ! {
     }
 }
 
-fn parse_u8(s: Option<&str>, radix: u32) -> Option<u8> {
-    u8::from_str_radix(s?, radix).ok()
-}
-
-async fn run(cmd: &str, info: &Info, out: &mut Reply) -> Then {
-    let mut then = Then::Nothing;
+async fn run(cmd: &str, info: &Info, out: &mut Reply) {
     let mut words = cmd.split_ascii_whitespace();
     let r = match words.next().unwrap_or("") {
-        "help" => out.write_str("help info bat mode N [sub] tilt near acc oled on|off|cfg C R M play [NAME|stop] tone HZ [MS] sweep FROM TO [MS] off reboot boot"),
+        "help" => out.write_str("help info bat mode N [VIEW] tilt acc play [NAME|stop] tone HZ [MS] sweep FROM TO [MS]"),
         "info" => {
             let m = info.mac;
             let up = Instant::now().as_secs();
@@ -133,40 +97,19 @@ async fn run(cmd: &str, info: &Info, out: &mut Reply) -> Then {
         },
         "mode" => {
             let number = words.next().and_then(|w| w.parse().ok()).unwrap_or(0);
-            if modes::set(number, words.next() == Some("sub")) {
+            if modes::set(number, words.next().map_or(1, |w| w.parse().unwrap_or(0))) {
                 out.write_str("OK")
             } else {
-                out.write_str("ERR mode 1..3 [sub]")
+                out.write_str("ERR no such mode or view")
             }
         }
         "tilt" => match tilt::latest() {
             Some(t) => write!(out, "yaw {:?} pitch {} roll {}: {} Hz {}%", t.yaw, t.pitch, t.roll, t.hz, t.loudness),
-            None => out.write_str("ERR only in mode 3"),
+            None => out.write_str("ERR only in mode 2"),
         },
-        "near" => nearby::describe(out),
         "acc" => match accel::sample().await {
             Ok(s) => write!(out, "x {} y {} z {} mg", accel::mg(s.x), accel::mg(s.y), accel::mg(s.z)),
             Err(e) => write!(out, "ERR {:?}", e),
-        },
-        "oled" => match words.next() {
-            Some("on") => {
-                oled::set_enabled(true);
-                out.write_str("OK")
-            }
-            Some("off") => {
-                oled::set_enabled(false);
-                out.write_str("OK")
-            }
-            Some("cfg") => {
-                let (c, r, m) = oled::config();
-                let col = parse_u8(words.next(), 10).unwrap_or(c);
-                let row = parse_u8(words.next(), 10).unwrap_or(r);
-                let com = parse_u8(words.next(), 16).unwrap_or(m);
-                oled::set_config(col, row, com);
-                let (c, r, m) = oled::config();
-                write!(out, "OK column {} row {} com {:02x}", c, r, m)
-            }
-            _ => out.write_str("ERR oled on|off|cfg C R M"),
         },
         "play" => match words.next() {
             None => {
@@ -215,20 +158,7 @@ async fn run(cmd: &str, info: &Info, out: &mut Reply) -> Then {
                 _ => out.write_str("ERR sweep FROM TO (100..8000 Hz) [MS] (5..10000)"),
             }
         }
-        "off" => {
-            then = Then::Off;
-            out.write_str("OK switching off")
-        }
-        "reboot" => {
-            then = Then::Reboot;
-            out.write_str("OK rebooting")
-        }
-        "boot" => {
-            then = Then::Bootloader;
-            out.write_str("OK bootloader")
-        }
         other => write!(out, "ERR unknown command '{}', try help", other),
     };
     let _ = r;
-    then
 }

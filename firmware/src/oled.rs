@@ -6,20 +6,17 @@
 //!
 //! - Up: VDD on → display off → init → clear → VBAT on → 100 ms → display on.
 //! - Down: display off → VBAT off → 100 ms → (VDD off).
-//! - **Not while USB is present** (release): VBAT comes from the cell, and the panel's current
-//!   would keep the charger from terminating. [`display_task`] powers the panel down on USB
-//!   insertion. For bring-up [`ON_USB`] lifts this.
+//! - **On USB only for [`ON_USB`]** after plugging in, a button press or a shake ([`wake`]): VBAT comes
+//!   from the cell, and the panel's current would keep the charger from terminating.
 //!
-//! Not verified yet: which of the SSD1315's 128 x 64 RAM columns/rows the 60 x 32 glass uses,
-//! and the COM pin configuration. The defaults below are a guess (centred: column 34, row 0,
-//! alternative COM pins); tune them live with `oled cfg <col> <row> <com>` on the console and
-//! the debug view (its 1 px frame must touch all four edges).
+//! The glass uses 60 x 32 of the SSD1315's 128 x 64 RAM: columns from [`COL_OFFSET`], rows from
+//! [`ROW_OFFSET`]. The debug view's 1 px frame must touch all four edges.
 //!
-//! What is shown depends on the mode, see `modes`: the eye, which moves while other badges are
-//! around, or the submode's information.
+//! What is shown depends on the mode, see `modes`: an animated eye ([`Eye`]), the orientation
+//! or debug info.
 
 use core::fmt::Write as _;
-use core::sync::atomic::{AtomicBool, AtomicU8, Ordering::Relaxed};
+use core::sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed};
 
 use ch58x_rs_kit::ble_periph::is_connected;
 use ch58x_rs_kit::log;
@@ -28,56 +25,46 @@ use embassy_time::{Duration, Instant, Timer};
 use crate::bus::{self, Error};
 use crate::modes::{self, Mode};
 use crate::text::{glyph, Line};
-use crate::{battery, nearby, power, tilt};
+use crate::{battery, power, shake, tilt};
 
 pub const ADDR: u8 = 0x3C;
 pub const W: usize = 60;
 pub const H: usize = 32;
 const PAGES: usize = H / 8;
 
-/// First RAM column of the glass (0xB0 page / column address). Guess, see module docs.
-static COL_OFFSET: AtomicU8 = AtomicU8::new(34);
+/// First RAM column of the glass (0xB0 page / column address).
+const COL_OFFSET: u8 = 34;
 /// 0xD3 display offset (vertical shift, wraps at 64).
-static ROW_OFFSET: AtomicU8 = AtomicU8::new(0);
+const ROW_OFFSET: u8 = 0;
 /// 0xDA argument: 0x12 alternative COM pins, 0x02 sequential.
-static COM_PINS: AtomicU8 = AtomicU8::new(0x12);
+const COM_PINS: u8 = 0x12;
 const CONTRAST: u8 = 0x7F;
 
-/// Bring-up: allow the display while USB is present (also on a charging boot, without
-/// PWR_HOLD). The panel then draws from the cell during charging, which can keep the TP4054
-/// from terminating. Set to `false` for the release firmware.
-pub const ON_USB: bool = true;
+/// On USB the display switches off this long after the last [`wake`], so that the cell gets charged
+/// completely.
+const ON_USB: Duration = Duration::from_secs(60);
 
-/// USB present and the display isn't allowed on USB.
+/// Last [`wake`], in ms since the start.
+static WOKEN_MS: AtomicU32 = AtomicU32::new(0);
+
+/// Switch the display back on (or keep it on) for [`ON_USB`]. No effect on battery, where it is
+/// always on.
+pub fn wake() {
+    WOKEN_MS.store(Instant::now().as_millis() as u32, Relaxed);
+}
+
+/// On USB, and [`ON_USB`] is over. Not on the boards that see USB when there is none.
 fn usb_blocks() -> bool {
-    !ON_USB && power::usb_present()
+    !cfg!(feature = "usblc6-workaround")
+        && power::usb_present()
+        && Instant::now().as_millis() as u32 - WOKEN_MS.load(Relaxed) >= ON_USB.as_millis() as u32
 }
 
 /// The panel is initialised and VBAT is on.
 static ON: AtomicBool = AtomicBool::new(false);
-/// Switched off from the console (`oled off`).
-static DISABLED: AtomicBool = AtomicBool::new(false);
-
-pub fn set_enabled(on: bool) {
-    DISABLED.store(!on, Relaxed);
-}
-
 pub fn is_on() -> bool {
     ON.load(Relaxed)
 }
-
-pub fn config() -> (u8, u8, u8) {
-    (COL_OFFSET.load(Relaxed), ROW_OFFSET.load(Relaxed), COM_PINS.load(Relaxed))
-}
-
-/// New RAM geometry; the display task re-initialises the panel.
-pub fn set_config(col: u8, row: u8, com: u8) {
-    COL_OFFSET.store(col.min(128 - W as u8), Relaxed);
-    ROW_OFFSET.store(row & 0x3F, Relaxed);
-    COM_PINS.store(com, Relaxed);
-    REINIT.store(true, Relaxed);
-}
-static REINIT: AtomicBool = AtomicBool::new(false);
 
 /// 1-bit frame buffer in the controller's page layout: byte `page * W + x`, bit `y % 8`.
 pub struct Frame(pub [u8; W * PAGES]);
@@ -139,17 +126,16 @@ fn clear_ram(bus: &mut bus::Bus) -> Result<(), Error> {
 }
 
 fn init_panel(bus: &mut bus::Bus) -> Result<(), Error> {
-    let (_, row, com) = config();
     cmds(bus, &[
         0xAE, // display off
         0xD5, 0x80, // clock divide / oscillator
         0xA8, (H - 1) as u8, // multiplex 1/32
-        0xD3, row, // display offset
+        0xD3, ROW_OFFSET, // display offset
         0x40, // start line 0
         0x8D, 0x14, // charge pump on (7.5 V)
         0x20, 0x02, // page addressing
         0xA1, 0xC8, // segment remap, COM scan direction (rotate: 0xA0, 0xC0)
-        0xDA, com, // COM pins configuration
+        0xDA, COM_PINS, // COM pins configuration
         0x81, CONTRAST,
         0xD9, 0xF1, // pre-charge
         0xDB, 0x20, // VCOMH
@@ -198,25 +184,91 @@ pub async fn power_down() {
 }
 
 pub async fn show(frame: &Frame) -> Result<(), Error> {
-    let c0 = COL_OFFSET.load(Relaxed);
     let mut g = bus::lock().await;
     let bus = g.bus();
     let mut chunk = [0u8; 1 + W];
     chunk[0] = 0x40;
     for page in 0..PAGES {
-        cmds(bus, &[0xB0 | page as u8, c0 & 0x0F, 0x10 | (c0 >> 4)])?;
+        cmds(bus, &[0xB0 | page as u8, COL_OFFSET & 0x0F, 0x10 | (COL_OFFSET >> 4)])?;
         chunk[1..].copy_from_slice(&frame.0[page * W..(page + 1) * W]);
         bus.blocking_write(ADDR, &chunk)?;
     }
     Ok(())
 }
 
-// The eye: `static EYE: [(u16, Frame); N]`, duration in ms and picture, generated by build.rs
-// from `assets/eye.pxo`.
-include!(concat!(env!("OUT_DIR"), "/eye.rs"));
+// Generated by build.rs: `EYE_CONFUSED`, `EYE_MUSIC` and `ROUGHRAT` from `assets/*.pxo`, and `MOODS`,
+// everything in `assets/random`. An animation is the duration in ms and the picture of each frame.
+include!(concat!(env!("OUT_DIR"), "/eyes.rs"));
+type Animation = &'static [(u16, Frame)];
+
+#[derive(Clone, Copy, PartialEq)]
+enum Face {
+    /// One of [`MOODS`].
+    Mood,
+    Confused,
+    Music,
+}
+
+/// The eye. In the main mode one random mood, looping; confused while the badge is shaken, then
+/// another mood. Coming back from audio mode also changes it.
+struct Eye {
+    face: Face,
+    /// Index in [`MOODS`].
+    mood: usize,
+    /// When the current animation started.
+    start: Instant,
+    /// Random generator state (xorshift32), never 0.
+    random: u32,
+}
+
+impl Eye {
+    fn new() -> Self {
+        let mut eye = Self { face: Face::Mood, mood: 0, start: Instant::now(), random: 1 };
+        eye.mood = eye.random_below(MOODS.len());
+        log!("Eye: {} (of {})", MOODS[eye.mood].0, MOODS.len());
+        eye
+    }
+
+    fn random_below(&mut self, n: usize) -> usize {
+        // SysTick, 0.13 us: random enough at the start (calibrating the LSI takes a varying time),
+        // and later through the moment of the shaking or button press
+        self.random ^= unsafe { ch58x_hal::ble::srand() };
+        self.random = self.random.max(1);
+        self.random ^= self.random << 13;
+        self.random ^= self.random >> 17;
+        self.random ^= self.random << 5;
+        (self.random >> 8) as usize % n
+    }
+
+    /// The picture to show now, and when the next one is due.
+    fn picture(&mut self) -> (&'static Frame, Instant) {
+        let face = if modes::mode() == Mode::Audio {
+            Face::Music
+        } else if shake::active() {
+            Face::Confused
+        } else {
+            Face::Mood
+        };
+        if face != self.face {
+            self.face = face;
+            self.start = Instant::now();
+            if face == Face::Mood {
+                // any but the last one (if there are several)
+                self.mood = (self.mood + 1 + self.random_below((MOODS.len() - 1).max(1))) % MOODS.len();
+                log!("Eye: {}", MOODS[self.mood].0);
+            }
+        }
+        let animation = match face {
+            Face::Mood => MOODS[self.mood].1,
+            Face::Confused => &EYE_CONFUSED,
+            Face::Music => &EYE_MUSIC,
+        };
+        current_frame(animation, self.start)
+    }
+}
 
 /// The current picture of an animation looping since `start`, and when the next one is due.
-fn current_frame(animation: &'static [(u16, Frame)], start: Instant) -> (&'static Frame, Instant) {
+fn current_frame(animation: Animation, start: Instant) -> (&'static Frame, Instant) {
     let now = start.elapsed().as_millis();
     let total: u64 = animation.iter().map(|(ms, _)| *ms as u64).sum();
     let mut end = now - now % total;
@@ -248,7 +300,17 @@ fn draw_debug(frame: &mut Frame) {
     }
 }
 
-/// Sound mode: the angles in degrees, and what they play.
+/// Info mode, second view: where to find the project (the font has upper case only, GitHub ignores case).
+fn draw_link(frame: &mut Frame) {
+    const LINES: [&str; 3] = ["GITHUB.COM/", "ROUGH-RAT/", "CITIZENBADGE"];
+    frame.clear();
+    for (i, line) in LINES.iter().enumerate() {
+        let width = 4 * line.len() - 1;
+        frame.text((W - width) / 2, 4 + 9 * i, line);
+    }
+}
+
+/// Audio mode, second view: the angles in degrees, and what they play.
 fn draw_tilt(frame: &mut Frame) {
     frame.clear();
     let mut lines = [const { Line::<15>::new() }; 4];
@@ -267,54 +329,25 @@ fn draw_tilt(frame: &mut Frame) {
     }
 }
 
-/// Nearby badges, strongest first: ID, signal strength in dBm and as a bar. More than three take
-/// turns, page by page. The first line is this badge's own ID and the number of badges it hears.
-fn draw_nearby(frame: &mut Frame) {
-    const ROWS: usize = 3;
-    const PAGE_MS: u64 = 3000;
-    frame.clear();
-    let (badges, count) = nearby::list();
-    let mut line = Line::<15>::new();
-    let _ = write!(line, "{:04X} SEES {}", nearby::own_id(), count);
-    frame.text(0, 0, line.as_str());
-
-    let pages = count.div_ceil(ROWS).max(1);
-    let page = (Instant::now().as_millis() / PAGE_MS) as usize % pages;
-    for (i, badge) in badges.iter().flatten().skip(page * ROWS).take(ROWS).enumerate() {
-        let y = 9 + 8 * i;
-        line.clear();
-        let _ = write!(line, "{:04X} {}", badge.id(), badge.rssi());
-        frame.text(0, y, line.as_str());
-        // -100 dBm (barely heard) .. -40 dBm (next to each other)
-        let bar = (badge.rssi() + 100).clamp(0, 60) as usize * 22 / 60;
-        frame.rect(38, y + 1, bar.max(1), 3, true);
-    }
-}
-
-/// Keeps the panel powered exactly while allowed (switched on, on battery, not shutting down,
-/// not disabled) and shows the current view.
+/// Keeps the panel powered exactly while allowed (switched on or on USB, see [`usb_blocks`], and not
+/// shutting down) and shows the current view.
 #[embassy_executor::task]
 pub async fn display_task() -> ! {
     let mut frame = Frame::new();
     let mut retry_at = Instant::now();
-    // since when other badges are around: the eye moves then, from the first picture on
-    let mut company: Option<Instant> = None;
+    let mut eye = Eye::new();
     loop {
-        let allowed = (power::holding() || (ON_USB && power::usb_present()))
+        let allowed = (power::holding() || power::usb_present())
             && !usb_blocks()
             && battery::display_allowed()
-            && !power::shutting_down()
-            && !DISABLED.load(Relaxed);
-        if REINIT.load(Relaxed) && ON.load(Relaxed) {
-            REINIT.store(false, Relaxed);
-            power_down().await;
-        }
+            && !power::shutting_down();
         if !allowed && (ON.load(Relaxed) || power::vbat_is_on()) {
             power_down().await;
+            log!("OLED off");
         }
         if allowed && !ON.load(Relaxed) && Instant::now() >= retry_at {
             match power_up().await {
-                Ok(()) => { log!("OLED on (column {}, row {}, COM 0x{:02x})", config().0, config().1, config().2); }
+                Ok(()) => { log!("OLED on"); }
                 Err(e) => {
                     log!("OLED: no answer at 0x{:02x} ({:?}), retrying in 5 s", ADDR, e);
                     power::set_vbat_for_display(false);
@@ -324,22 +357,19 @@ pub async fn display_task() -> ! {
         }
         let mut wake = Instant::now() + Duration::from_millis(50);
         if ON.load(Relaxed) {
-            company = if nearby::any() { company.or(Some(Instant::now())) } else { None };
-            let picture = if modes::submode() {
-                match modes::mode() {
-                    Mode::Nearby => draw_nearby(&mut frame),
-                    Mode::Second => draw_debug(&mut frame),
-                    Mode::Sound => draw_tilt(&mut frame),
+            let (picture, next) = match (modes::mode(), modes::view()) {
+                (Mode::Main, _) | (Mode::Audio, 0) => eye.picture(),
+                (Mode::Info, 2) => current_frame(&ROUGHRAT, Instant::from_ticks(0)),
+                (mode, view) => {
+                    match (mode, view) {
+                        (Mode::Audio, _) => draw_tilt(&mut frame),
+                        (_, 0) => draw_debug(&mut frame),
+                        _ => draw_link(&mut frame),
+                    }
+                    (&frame, wake)
                 }
-                &frame
-            } else if let Some(start) = company {
-                // the same eye in all modes for now
-                let (picture, next) = current_frame(&EYE, start);
-                wake = wake.min(next); // on time for the next animation frame
-                picture
-            } else {
-                &EYE[0].1
             };
+            wake = wake.min(next); // on time for the next animation frame
             if let Err(e) = show(picture).await {
                 log!("OLED: write failed ({:?})", e);
             }
