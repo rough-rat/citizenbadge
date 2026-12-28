@@ -15,6 +15,15 @@ fn main() {
     println!("cargo:rerun-if-changed=build.rs");
 
     let out = PathBuf::from(env::var("OUT_DIR").unwrap());
+    // the fake LLM's script
+    let scripts = dir.join("fakellm/scripts");
+    println!("cargo:rerun-if-changed={}", scripts.display());
+    let script = fakellm::load::load(&scripts.join("roachgpt.toml")).unwrap_or_else(|e| panic!("fakellm script: {e}"));
+    for warning in &script.warnings {
+        println!("cargo:warning=fakellm script: {warning}");
+    }
+    fs::write(out.join("script.rs"), fakellm::codegen::rust_static("SCRIPT", &script.script)).unwrap();
+
     let assets = dir.join("../assets");
     let mut code = convert_animation(&assets.join("eye_confused.pxo"), "EYE_CONFUSED");
     code += &convert_animation(&assets.join("eye_music.pxo"), "EYE_MUSIC");

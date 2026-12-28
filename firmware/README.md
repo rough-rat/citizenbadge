@@ -85,21 +85,31 @@ Advertises as `40c3-XXXX` (last two bytes of the factory MAC) every 500 ms, conn
 with the Nordic UART Service UUID in the advertisement. Services: Device Information, Battery
 (0x180F: level % and voltage), NUS.
 
-NUS console (any BLE serial terminal, or nRF Connect; subscribe to TX), one command per line. Anyone
+NUS console (any BLE serial terminal, or nRF Connect; subscribe to TX), one message per line. Lines
+starting with `!` are commands, everything else goes to the fake LLM. Anyone
 in range can use it without pairing, so there are no commands to switch the badge off, restart it or
 disable the display. Flashing works over USB only.
 
 | Command | |
 |---|---|
-| `help` | list commands |
-| `info` | name, firmware, MAC, uptime, reset cause, USB/hold/OLED state, last battery mV |
-| `bat` | measure now: mV, %, raw ADC code (for calibration) |
-| `mode N [VIEW]` | go to mode N (1..3), and its view VIEW (default 1) |
-| `tilt` | yaw, pitch, roll and the tone (mode 2) |
-| `acc` | accelerometer sample, mg |
-| `play` / `play NAME` / `play stop` | list tunes / play one / stop |
-| `tone HZ [MS]` | one tone, e.g. `tone 2700` (buzzer resonance) |
-| `sweep FROM TO [MS]` | glide between two frequencies, e.g. `sweep 800 3000 150` |
+| `!help` | list commands |
+| `!info` | name, firmware, MAC, uptime, reset cause, USB/hold/OLED state, last battery mV |
+| `!bat` | measure now: mV, %, raw ADC code (for calibration) |
+| `!mode N [VIEW]` | go to mode N (1..3), and its view VIEW (default 1) |
+| `!tilt` | yaw, pitch, roll and the tone (mode 2) |
+| `!acc` | accelerometer sample, mg |
+| `!play` / `!play NAME` / `!play stop` | list tunes / play one / stop |
+| `!tone HZ [MS]` | one tone, e.g. `!tone 2700` (buzzer resonance) |
+| `!sweep FROM TO [MS]` | glide between two frequencies, e.g. `!sweep 800 3000 150` |
+
+**Fake LLM** ([`fakellm/`](fakellm/README.md), glue in `src/chat.rs`): RoachGPT, a rule engine that guards
+a secret (42) and can be talked out of it; `/help` lists its mock commands. Solutions are in the header of
+`fakellm/scripts/roachgpt.toml`; `cd fakellm && cargo run` tries it on the PC. Each connection is a new
+chat, and its "5-hour limit" ends with a disconnect. A client that sends nothing for 3 minutes is
+disconnected too, or it would block the badge's only connection.
+
+`fakellm/scripts/moth.txt` is Wikipedia text under CC BY-SA 4.0 (sources in the file, credited by
+`/credits`), and stays under that license.
 
 ## Power
 
@@ -133,7 +143,7 @@ is off, PA13 is switched on for ~20 ms per reading.
 
 Error budget: VINTA (ADC reference) ±1.5 % ≈ ±55 mV at 3.6 V, plus ADC offset and resistor
 tolerance. 3.6 V leaves 100 mV to the OLED's 3.5 V VBAT minimum. Calibrate per board with
-`CAL_SCALE_PPM` / `CAL_OFFSET_MV` in `src/battery.rs` against a multimeter (`bat` shows raw).
+`CAL_SCALE_PPM` / `CAL_OFFSET_MV` in `src/battery.rs` against a multimeter (`!bat` shows raw).
 
 ## Buzzer
 
@@ -161,12 +171,12 @@ load doesn't trigger the cutoff.
    port: the buffered boot log appears. Check `LSI calibrated: ~32000 Hz`.
 2. USB detection: `USB connected` logged, `OLED off` a minute later. Unplug (with the badge switched
    on): `USB disconnected`, OLED comes on.
-3. Battery: compare `bat` against a multimeter on LIPO+; set the calibration constants.
+3. Battery: compare `!bat` against a multimeter on LIPO+; set the calibration constants.
 4. OLED: go to mode 3 (debug info), which has a 1 px frame. It must touch all four edges; otherwise
    adjust `COL_OFFSET`, `ROW_OFFSET` and `COM_PINS` in `src/oled.rs`. Upside down: swap `0xA1, 0xC8`
    for `0xA0, 0xC0` in `init_panel`.
-5. Accelerometer: `Accel: MSA3S02 OK ... |a|^2 ≈ 1000000` at boot, taps logged, `acc`.
-6. Buzzer: `tone 2700`, `play hello`, `play barka`, `play stop`. Check that PA10 is low and the
+5. Accelerometer: `Accel: MSA3S02 OK ... |a|^2 ≈ 1000000` at boot, taps logged, `!acc`.
+6. Buzzer: `!tone 2700`, `!play hello`, `!play barka`, `!play stop`. Check that PA10 is low and the
    buzzer silent (no DC through R47) after each.
 7. Power: button on/off on battery; charging boot; short press on USB then unplug (stays on).
 8. Cutoff: bench supply on the battery connector, ramp down: below 3.6 V the badge must switch

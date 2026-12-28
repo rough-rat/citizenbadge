@@ -1,0 +1,25 @@
+[package]
+name = "fakellm"
+version = "0.1.0"
+edition = "2021"
+description = "Fake LLM for the badge (from 40c3_ARG): ELIZA-style rule engine with a Markov filler"
+license = "MIT"
+
+# The core (`src/lib.rs` without the `cli` feature) is no_std and allocation-free, so the firmware
+# can use it with `default-features = false`. The `cli` feature adds the TOML script loader and
+# the `fakellm` binary for trying scripts on a PC.
+[features]
+default = ["cli"]
+cli = ["dep:serde", "dep:toml"]
+
+[dependencies]
+serde = { version = "1", features = ["derive"], optional = true }
+toml = { version = "0.8", optional = true }
+
+[[bin]]
+name = "fakellm"
+path = "src/main.rs"
+required-features = ["cli"]
+
+# Not part of the firmware's workspace.
+[workspace]

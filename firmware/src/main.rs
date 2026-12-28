@@ -1,7 +1,7 @@
 //! Firmware for the 40c3 badge (CH582F, 60 x 32 OLED, MSA3S02 accelerometer, LiPo).
 //!
 //! Power control and the low-battery cutoff (`power`, `battery`), logs on
-//! USB CDC, a console over the Nordic UART Service (`console`), the OLED views (`oled`),
+//! USB CDC, a console over the Nordic UART Service (`console`) with a fake LLM (`chat`), the OLED views (`oled`),
 //! modes and the second button (`modes`), sound by orientation (`tilt`), shake detection (`shake`),
 //! the accelerometer (`accel`) and ABC melodies on the buzzer (`buzzer`).
 //!
@@ -32,6 +32,7 @@ mod accel;
 mod battery;
 mod bus;
 mod buzzer;
+mod chat;
 mod console;
 mod modes;
 mod oled;
@@ -186,6 +187,7 @@ async fn app_main(spawner: Spawner) -> ! {
     }
     set_advertising_interval(ADV_INTERVAL);
     set_connection_parameters(12, 24, 0); // 15..30 ms, responsive console
+    spawner.must_spawn(chat::idle_task());
     spawner.must_spawn(console::console(console::Info { name, mac, reset_cause: hal::wdog::reset_cause() }));
 
     // Reset when the firmware hangs (0.56 s at 60 MHz, fed by the executor). On battery a reset

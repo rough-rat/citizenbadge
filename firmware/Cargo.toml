@@ -1,6 +1,6 @@
 [package]
 name = "badge-40c3"
-version = "1.0.0"
+version = "1.1.0"
 edition = "2021"
 license = "MIT"
 
@@ -32,11 +32,15 @@ embassy-sync = "0.6.2"
 embassy-time = "0.4.0"
 embedded-hal = "1.0"
 libm = "0.2"
+# Fake LLM of the console (no_std core); build.rs compiles its script in.
+fakellm = { path = "fakellm", default-features = false }
 abc-note-stream = { git = "https://github.com/rough-rat/abc-note-stream", rev = "9f72509" }
 
 [build-dependencies]
 # build.rs: assets/*.pxo (Pixelorama) -> 1-bit frames
 serde_json = "1"
+# script loader and code generator
+fakellm = { path = "fakellm" }
 zip = { version = "2", default-features = false, features = ["deflate"] }
 
 [profile.dev]
@@ -48,3 +52,7 @@ panic = "abort"
 opt-level = "z"
 lto = false
 codegen-units = 1
+
+[workspace]
+# built for the PC on its own, see fakellm/README.md
+exclude = ["fakellm"]

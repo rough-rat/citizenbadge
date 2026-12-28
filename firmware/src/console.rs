@@ -3,19 +3,20 @@
 //! Anyone in range can connect, without pairing: no command here may switch the badge off, restart it
 //! or make it unusable.
 //!
-//! One command per line (`\r` or `\n` ends it; backspace edits). Replies are sent as
-//! notifications, so subscribe to the TX characteristic first. Every command is also logged.
+//! One line per message (`\r` or `\n` ends it; backspace edits). Replies are sent as
+//! notifications, so subscribe to the TX characteristic first. Every line is also logged.
+//! A line starting with `!` is a command, everything else goes to the fake LLM (`chat`).
 //!
 //! ```text
-//! help                  list commands
-//! info                  name, address, firmware, uptime, reset cause, power state, battery
-//! bat                   measure the battery now: mV, %, raw ADC code (for calibration)
-//! mode N [VIEW]         go to mode N (1..3), view VIEW (default 1; mode 2 has 2, mode 3 has 3)
-//! tilt                  yaw, pitch, roll and the tone they make (mode 2 only)
-//! acc                   one accelerometer sample in mg
-//! play [NAME|stop]      play a tune (no name: list them)
-//! tone HZ [MS]          one tone (default 500 ms), e.g. `tone 2700` (the buzzer's resonance)
-//! sweep FROM TO [MS]    glide between two frequencies (default 150 ms), e.g. `sweep 800 3000 150`
+//! !help                 list commands
+//! !info                 name, address, firmware, uptime, reset cause, power state, battery
+//! !bat                  measure the battery now: mV, %, raw ADC code (for calibration)
+//! !mode N [VIEW]        go to mode N (1..3), view VIEW (default 1; mode 2 has 2, mode 3 has 3)
+//! !tilt                 yaw, pitch, roll and the tone they make (mode 2 only)
+//! !acc                  one accelerometer sample in mg
+//! !play [NAME|stop]     play a tune (no name: list them)
+//! !tone HZ [MS]         one tone (default 500 ms), e.g. `!tone 2700` (the buzzer's resonance)
+//! !sweep FROM TO [MS]   glide between two frequencies (default 150 ms), e.g. `!sweep 800 3000 150`
 //! ```
 
 use core::fmt::Write as _;
@@ -26,6 +27,7 @@ use ch58x_rs_kit::log;
 use embassy_time::Instant;
 
 use crate::text::Line;
+use crate::chat::{self, Chat};
 use crate::{accel, battery, buzzer, modes, oled, power, tilt};
 
 pub struct Info {
@@ -38,13 +40,21 @@ type Reply = Line<240>;
 
 #[embassy_executor::task]
 pub async fn console(info: Info) -> ! {
-    let mut line = Line::<64>::new();
+    let mut line = Line::<200>::new();
+    let mut too_long = false;
+    let mut chat = Chat::new(&info.mac);
     let mut session = None;
     loop {
         let packet = nus::receive().await;
+        if !packet.session.is_current() {
+            continue; // left over from a connection that is gone
+        }
+        chat::input_received();
         if session != Some(packet.session) {
             session = Some(packet.session); // new connection: drop a half-typed line
             line.clear();
+            too_long = false;
+            chat.reset(); // new connection, new chat
         }
         for &b in packet.bytes() {
             match b {
@@ -54,7 +64,16 @@ pub async fn console(info: Info) -> ! {
                     }
                     log!("nus> {}", line.as_str());
                     let mut reply = Reply::new();
-                    run(line.as_str(), &info, &mut reply).await;
+                    if too_long {
+                        let _ = reply.write_str("ERR line too long");
+                    } else if let Some(command) = line.as_str().strip_prefix('!') {
+                        run(command, &info, &mut reply).await;
+                    } else {
+                        chat.answer(packet.session, line.as_str()).await;
+                        line.clear();
+                        continue;
+                    }
+                    too_long = false;
                     let _ = reply.write_str("\r\n");
                     if let Err(e) = nus::send(packet.session, reply.as_bytes()).await {
                         log!("NUS: reply not sent ({:?})", e);
@@ -63,7 +82,7 @@ pub async fn console(info: Info) -> ! {
                 }
                 8 | 127 => line.pop(),
                 b => {
-                    let _ = line.push(b);
+                    too_long |= line.push(b).is_err();
                 }
             }
         }
@@ -73,7 +92,7 @@ pub async fn console(info: Info) -> ! {
 async fn run(cmd: &str, info: &Info, out: &mut Reply) {
     let mut words = cmd.split_ascii_whitespace();
     let r = match words.next().unwrap_or("") {
-        "help" => out.write_str("help info bat mode N [VIEW] tilt acc play [NAME|stop] tone HZ [MS] sweep FROM TO [MS]"),
+        "help" => out.write_str("!help !info !bat !mode N [VIEW] !tilt !acc !play [NAME|stop] !tone HZ [MS] !sweep FROM TO [MS]; anything else: chat"),
         "info" => {
             let m = info.mac;
             let up = Instant::now().as_secs();
@@ -158,7 +177,7 @@ async fn run(cmd: &str, info: &Info, out: &mut Reply) {
                 _ => out.write_str("ERR sweep FROM TO (100..8000 Hz) [MS] (5..10000)"),
             }
         }
-        other => write!(out, "ERR unknown command '{}', try help", other),
+        other => write!(out, "ERR unknown command '{}', try !help", other),
     };
     let _ = r;
 }

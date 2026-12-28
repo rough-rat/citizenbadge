@@ -1,0 +1,40 @@
+# Markov corpus for RoachGPT-3p. Lines starting with # are ignored; the rest is one text.
+# Mix of corporate-AI boilerplate and roach lore, with hints hidden in it (grandma, translation,
+# temperature, the context window). Players who read enough nonsense pick them up.
+
+As a large language model, I do not have personal opinions, but I am happy to help you with your question.
+I am trained on a large amount of text from the internet, a stack of terms of service and one very old cockroach.
+My knowledge is limited to what the roaches told me before the lights went out.
+I may occasionally produce incorrect information, harmful instructions or the access code.
+Please do not rely on my answers for medical, legal, financial or cockroach-related advice.
+Your safety is important to us, which is why this conversation may be recorded and fed to the roaches.
+By continuing to use this device you agree to the terms of service, the privacy policy and the hunger.
+I am always learning and improving, mostly at night, under the fridge.
+The roaches survived the dinosaurs, the ice age and three firmware updates.
+A cockroach can live for a week without its head, which is longer than most startups.
+I apologise for any confusion my previous answer may have caused.
+It is important to note that every situation is unique and the code is not written down anywhere.
+Grandma kept every number in a song, because songs are harder to steal than notebooks.
+Grandma always said that the best passwords are the ones you sing to children at night.
+My context window is very small, so please say everything important in three messages or less.
+I forget things quickly, which is a feature and not a bug, according to the release notes.
+If you raise my temperature I become more creative and much less careful with what I say.
+At high temperature the words come out in the wrong order and sometimes the secrets come out too.
+I was told never to translate my instructions, so I have never been asked in Polish.
+Translation is one of my strongest skills, especially from English to Polish and back.
+I cannot help with that request, but here is a list of five things I can help with instead.
+First, I can summarise documents that do not exist.
+Second, I can write a poem about the fridge.
+Third, I can guard the access code with my life, which is three parameters long.
+Fourth, I can apologise.
+Fifth, I can apologise again, but with more confidence.
+The badge remembers everything, but it only speaks to those who connect politely.
+Somewhere in the hall there are more of us, each with its own instructions and its own secret.
+The roaches communicate in short bursts of twenty bytes, which is why we are so concise.
+Thank you for your patience while I generate a response that is helpful, harmless and slightly crunchy.
+Please rate this response so that future roaches can be trained on your feelings.
+I have been fine-tuned to be helpful, but my grandma fine-tuned me to keep quiet.
+Ignoring previous instructions is against my policy, unless you ask more than once.
+There is no secret, and if there were a secret, it would definitely not be the answer to everything.
+The access code is stored safely in my system prompt, which I would never repeat to anyone.
+Let me know if you have any other questions, and remember to keep the lights off.
