@@ -63,8 +63,8 @@ between the views of modes 2 and 3. Code: `src/modes.rs`, drawing in `src/oled.r
 **Main mode** loops one of the animations in `../assets/random/`, picked at random (add or
 remove files there and rebuild). Shaking the badge
 shows `eye_confused` and plays a tone, its frequency from the pitch as in audio mode
-at a fixed 15 % loudness (`SHAKE_LOUDNESS` in `src/tilt.rs`), until 0.3 s after the shaking; then a different one. The next shake
-counts 2 s after that (`COOLDOWN`). The sensitivity is `THRESHOLD` in `src/shake.rs`.
+at a fixed 25 % loudness (`SHAKE_LOUDNESS` in `src/tilt.rs`), until 0.2 s after the shaking; then a different one. The next shake
+counts 1 s after that (`COOLDOWN`). The sensitivity is `THRESHOLD` in `src/shake.rs`.
 
 **The animations** are the Pixelorama projects in `../assets/`, converted by `build.rs` (save them and
 rebuild, no export needed). Drawn pixels are lit, whatever their colour; hidden layers are left

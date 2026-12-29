@@ -24,7 +24,7 @@ const SMOOTHING: f32 = 0.1;
 const AFTER: Duration = Duration::from_millis(200);
 
 /// After [`active`] ends, shaking is ignored for this long (also right after the start).
-const COOLDOWN: Duration = Duration::from_secs(2);
+const COOLDOWN: Duration = Duration::from_secs(1);
 
 /// End of [`active`], in ms since the start.
 static UNTIL_MS: AtomicU32 = AtomicU32::new(0);

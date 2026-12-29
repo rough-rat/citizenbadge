@@ -41,7 +41,7 @@ const PITCH_OCTAVES: f32 = 1.5;
 const UPRIGHT: f32 = 0.2;
 
 /// Loudness while the badge is shaken in the main mode, 0..=100.
-const SHAKE_LOUDNESS: u32 = 15;
+const SHAKE_LOUDNESS: u32 = 25;
 
 const POLL_MS: u64 = 20;
 /// Weight of a new sample in the average (hand tremor, noise): settles in ~0.1 s.
